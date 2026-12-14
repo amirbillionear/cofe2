@@ -1,0 +1,341 @@
+@import "tailwindcss";
+
+@font-face {
+  font-family: 'RokhFaNum';
+  src: url('/fonts/RokhFaNum-Light.woff2') format('woff2');
+  font-weight: 300;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: 'RokhFaNum';
+  src: url('/fonts/RokhFaNum-Regular.woff2') format('woff2');
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: 'RokhFaNum';
+  src: url('/fonts/RokhFaNum-Medium.woff2') format('woff2');
+  font-weight: 500;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: 'DoranFaNum';
+  src: url('/fonts/DoranFaNum-Light.woff2') format('woff2');
+  font-weight: 300;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: 'DoranFaNum';
+  src: url('/fonts/DoranFaNum-Regular.woff2') format('woff2');
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: 'DoranFaNum';
+  src: url('/fonts/DoranFaNum-Medium.woff2') format('woff2');
+  font-weight: 500;
+  font-style: normal;
+  font-display: swap;
+}
+
+:root {
+  --page: #e4c3c8;
+  --wall: #f8e6ec;
+  --accent: #d8738c;
+  --ink: #3b2530;
+  --dark: #2a1820;
+  --muted: rgba(59, 37, 48, 0.55);
+  --price: #7a1d3a;
+  --step-current: #8b2a46;
+  --addon-tag: #e2557c;
+  --title-dot: #b0244a;
+  --ml-fill: #a83a5a;
+  --ease: cubic-bezier(0.22, 0.8, 0.24, 1);
+  --ease-push: cubic-bezier(0.65, 0, 0.25, 1);
+  --u: min(1vw, 1.6vh);
+  --sw: 1440px;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background-color: var(--page);
+  color: var(--ink);
+  font-family: 'DoranFaNum', system-ui, -apple-system, sans-serif;
+  -webkit-font-smoothing: antialiased;
+  user-select: none;
+}
+
+.font-serif-display {
+  font-family: 'RokhFaNum', 'DoranFaNum', system-ui, sans-serif;
+  font-weight: 400;
+  letter-spacing: 0;
+}
+
+.font-mono-spec {
+  font-family: 'DoranFaNum', system-ui, sans-serif;
+  letter-spacing: 0;
+}
+
+/* Load reveal */
+.reveal {
+  opacity: 0;
+  transform: translateY(14px);
+  will-change: opacity, transform;
+}
+
+.scene.loaded .reveal {
+  opacity: 1;
+  transform: translateY(0);
+  transition:
+    opacity 1s var(--ease) var(--delay, 0s),
+    transform 1s var(--ease) var(--delay, 0s);
+}
+
+/* Pour fade-out layer */
+.fx {
+  transition: opacity 0.28s var(--ease);
+}
+
+.scene.pour .fx {
+  opacity: 0 !important;
+  pointer-events: none !important;
+}
+
+/* Step bars */
+.step-bar-track {
+  height: 2px;
+  background-color: rgba(59, 37, 48, 0.16);
+  position: relative;
+  overflow: hidden;
+}
+
+.step-bar-fill {
+  position: absolute;
+  inset: 0;
+  background-image: linear-gradient(var(--accent), var(--accent));
+  background-repeat: no-repeat;
+  background-position: right center;
+  background-size: 0% 100%;
+  transition: background-size 0.8s var(--ease);
+}
+
+.step-bar-fill.is-done {
+  background-size: 100% 100%;
+}
+
+.step-bar-fill.is-current {
+  background-image: linear-gradient(var(--step-current), var(--step-current));
+  background-size: 100% 100%;
+}
+
+/* Pill & Round buttons */
+.pill-btn {
+  background-color: var(--dark);
+  color: #ffffff;
+  font-family: 'DoranFaNum', system-ui, -apple-system, sans-serif;
+  border: none;
+  border-radius: 9999px;
+  cursor: pointer;
+  letter-spacing: 0;
+  transition:
+    transform 0.24s var(--ease),
+    box-shadow 0.24s var(--ease),
+    background-color 0.24s var(--ease);
+  box-shadow: 0 8px 20px rgba(42, 24, 32, 0.16);
+}
+
+.pill-btn:hover:not(:disabled) {
+  transform: translateY(-2px);
+  box-shadow: 0 12px 28px rgba(42, 24, 32, 0.24);
+}
+
+.pill-btn:active:not(:disabled) {
+  transform: translateY(0);
+}
+
+.round-btn {
+  width: max(34px, calc(3 * var(--u)));
+  height: max(34px, calc(3 * var(--u)));
+  border-radius: 9999px;
+  border: none;
+  background-color: rgba(255, 255, 255, 0.62);
+  color: var(--ink);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  box-shadow: 0 4px 16px rgba(59, 37, 48, 0.08);
+  transition:
+    transform 0.22s var(--ease),
+    background-color 0.22s var(--ease),
+    box-shadow 0.22s var(--ease);
+}
+
+.round-btn:hover {
+  transform: scale(1.07);
+  background-color: #ffffff;
+  box-shadow: 0 8px 20px rgba(59, 37, 48, 0.12);
+}
+
+/* Layer anatomy animations */
+@keyframes leaderGrow {
+  from {
+    transform: scaleX(0);
+  }
+  to {
+    transform: scaleX(1);
+  }
+}
+
+@keyframes labelSlideIn {
+  from {
+    opacity: 0;
+    transform: translateX(10px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+.layer-leader {
+  transform-origin: left center;
+  animation: leaderGrow 0.7s var(--ease) both;
+}
+
+.layer-text {
+  animation: labelSlideIn 0.65s var(--ease) both;
+}
+
+/* Arc items */
+.arc-item-motion {
+  transition:
+    transform 0.9s var(--ease),
+    opacity 0.6s var(--ease);
+}
+
+.arc-item-motion.no-transition {
+  transition: none !important;
+}
+
+.arc-icon-btn {
+  transition:
+    width 0.9s var(--ease),
+    height 0.9s var(--ease),
+    background-color 0.6s var(--ease),
+    color 0.6s var(--ease),
+    box-shadow 0.6s var(--ease);
+}
+
+.arc-icon-btn.no-transition {
+  transition: none !important;
+}
+
+/* Video edge fades */
+.video-fade-x {
+  mask-image: linear-gradient(
+    to right,
+    transparent 0%,
+    black 7%,
+    black 93%,
+    transparent 100%
+  );
+  -webkit-mask-image: linear-gradient(
+    to right,
+    transparent 0%,
+    black 7%,
+    black 93%,
+    transparent 100%
+  );
+}
+
+.video-fade-y {
+  mask-image: linear-gradient(
+    to bottom,
+    transparent 0%,
+    black 10%,
+    black 88%,
+    transparent 100%
+  );
+  -webkit-mask-image: linear-gradient(
+    to bottom,
+    transparent 0%,
+    black 10%,
+    black 88%,
+    transparent 100%
+  );
+}
+
+/* Receipt slide transition */
+.receipt-shell {
+  transition:
+    opacity 0.6s var(--ease),
+    transform 0.8s var(--ease);
+}
+
+/* Portrait layout overrides */
+@media (max-aspect-ratio: 1/1) {
+  .portrait-hide {
+    display: none !important;
+  }
+
+  .step-bars-wrap {
+    position: fixed !important;
+    left: 16px !important;
+    right: 16px !important;
+    bottom: 14px !important;
+    top: auto !important;
+    justify-content: space-between !important;
+    gap: 6px !important;
+    z-index: 30;
+  }
+
+  .step-bar-item {
+    width: auto !important;
+    flex: 1 1 0%;
+  }
+
+  .step-bar-label {
+    display: none !important;
+  }
+}
+
+/* Focus visibility */
+button:focus-visible {
+  outline: 2px solid var(--step-current);
+  outline-offset: 2px;
+}
+
+/* Reduced motion */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    transition-duration: 0.01s !important;
+    animation-duration: 0.01s !important;
+    transition-delay: 0s !important;
+    animation-delay: 0s !important;
+  }
+}
