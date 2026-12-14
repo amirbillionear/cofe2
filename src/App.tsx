@@ -1,13 +1,31 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, {
+  Suspense,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import { IngredientIcon, PauseIcon, PlayIcon, ResetIcon } from './components/Icons';
-import { ReceiptCard } from './components/ReceiptCard';
+import { PriceDisplay } from './components/PriceDisplay';
 import {
   BASE_PRICE,
   FILL_TOPS,
-  formatPersianPrice,
   PARFAIT_STEPS,
   toPersianDigits,
 } from './data/parfait';
+import {
+  getMemoryCachedUrl,
+  hydratePersistedVideos,
+  prioritizeVideoUrls,
+  startVideoPreloadQueue,
+  subscribeMediaCache,
+} from './utils/mediaCache';
+
+const LazyReceiptCard = React.lazy(() =>
+  import('./components/ReceiptCard').then((m) => ({ default: m.ReceiptCard }))
+);
 
 interface LayoutMetrics {
   W: number;
@@ -22,6 +40,19 @@ interface LayoutMetrics {
   cx: number;
   cy: number;
   R: number;
+}
+
+function getViewportSize() {
+  if (typeof window === 'undefined') return { W: 1440, H: 900 };
+  const W = Math.max(
+    1,
+    window.visualViewport?.width ?? window.innerWidth ?? document.documentElement.clientWidth
+  );
+  const H = Math.max(
+    1,
+    window.visualViewport?.height ?? window.innerHeight ?? document.documentElement.clientHeight
+  );
+  return { W, H };
 }
 
 function computeLayout(W: number, H: number): LayoutMetrics {
@@ -58,12 +89,25 @@ function computeLayout(W: number, H: number): LayoutMetrics {
   return { W, H, isPortrait, u, SW, SH, SX, SY, edgeFadeX, cx, cy, R };
 }
 
-function createJarMaskDataUrl(): string {
+let cachedJarMaskObjectUrl: string | null = null;
+let jarMaskGenerating = false;
+
+function ensureJarMaskUrl(callback: (url: string) => void) {
+  if (cachedJarMaskObjectUrl) {
+    callback(cachedJarMaskObjectUrl);
+    return;
+  }
+  if (jarMaskGenerating) return;
+  jarMaskGenerating = true;
+
   const canvas = document.createElement('canvas');
   canvas.width = 1280;
   canvas.height = 720;
   const ctx = canvas.getContext('2d');
-  if (!ctx) return '';
+  if (!ctx) {
+    jarMaskGenerating = false;
+    return;
+  }
 
   ctx.fillStyle = '#ffffff';
   ctx.fillRect(0, 0, 1280, 720);
@@ -72,7 +116,10 @@ function createJarMaskDataUrl(): string {
   shapeCanvas.width = 1280;
   shapeCanvas.height = 720;
   const sctx = shapeCanvas.getContext('2d');
-  if (!sctx) return '';
+  if (!sctx) {
+    jarMaskGenerating = false;
+    return;
+  }
 
   sctx.fillStyle = '#000000';
   sctx.filter = 'blur(3px)';
@@ -98,7 +145,18 @@ function createJarMaskDataUrl(): string {
   ctx.globalCompositeOperation = 'destination-out';
   ctx.drawImage(shapeCanvas, 0, 0);
 
-  return canvas.toDataURL('image/png');
+  if (typeof canvas.toBlob === 'function') {
+    canvas.toBlob((blob) => {
+      jarMaskGenerating = false;
+      if (!blob) return;
+      cachedJarMaskObjectUrl = URL.createObjectURL(blob);
+      callback(cachedJarMaskObjectUrl);
+    }, 'image/png');
+  } else {
+    jarMaskGenerating = false;
+    cachedJarMaskObjectUrl = canvas.toDataURL('image/png');
+    callback(cachedJarMaskObjectUrl);
+  }
 }
 
 function prefersReducedMotion(): boolean {
@@ -106,16 +164,20 @@ function prefersReducedMotion(): boolean {
   return window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 }
 
+const ALL_VIDEO_URLS = PARFAIT_STEPS.map((s) => s.videoUrl);
+const BACKGROUND_PRELOAD_ORDER = [...ALL_VIDEO_URLS.slice(1), ALL_VIDEO_URLS[0]];
+
 export default function App() {
-  const [layout, setLayout] = useState<LayoutMetrics>(() =>
-    computeLayout(
-      typeof window !== 'undefined' ? window.innerWidth : 1440,
-      typeof window !== 'undefined' ? window.innerHeight : 900
-    )
-  );
-  const [jarMaskUrl, setJarMaskUrl] = useState<string>('');
+  const [layout, setLayout] = useState<LayoutMetrics>(() => {
+    const { W, H } = getViewportSize();
+    return computeLayout(W, H);
+  });
+  const [jarMaskUrl, setJarMaskUrl] = useState<string>(() => cachedJarMaskObjectUrl ?? '');
   const [loaded, setLoaded] = useState(false);
   const [arcReady, setArcReady] = useState(false);
+  const [video0PreloadReady, setVideo0PreloadReady] = useState(false);
+  const [clip0Playing, setClip0Playing] = useState(false);
+  const [mountedUpTo, setMountedUpTo] = useState(0);
 
   const [stepIndex, setStepIndex] = useState(0);
   const [crunchAdded, setCrunchAdded] = useState(false);
@@ -131,6 +193,10 @@ export default function App() {
   const [prevClip, setPrevClip] = useState<number | null>(null);
   const [crossfadingClip, setCrossfadingClip] = useState<number | null>(null);
 
+  const [videoSrcs, setVideoSrcs] = useState<string[]>(() =>
+    ALL_VIDEO_URLS.map((url) => getMemoryCachedUrl(url) ?? url)
+  );
+
   const [bigWord, setBigWord] = useState<{
     text: string;
     color: string;
@@ -143,9 +209,6 @@ export default function App() {
     enjoy: false,
   });
 
-  const [displayedPrice, setDisplayedPrice] = useState(BASE_PRICE);
-  const displayedPriceRef = useRef(BASE_PRICE);
-
   const [isTouchDevice, setIsTouchDevice] = useState(false);
   const [cursorVisible, setCursorVisible] = useState(false);
   const [hoveringJar, setHoveringJar] = useState(false);
@@ -157,12 +220,14 @@ export default function App() {
   const busyRef = useRef(false);
   const autoplayRef = useRef(false);
   const stepIndexRef = useRef(0);
+  const activeClipRef = useRef(0);
+  const preloadStartedRef = useRef(false);
   const timeoutsRef = useRef<number[]>([]);
   const videoMonitorRafRef = useRef<number | null>(null);
-  const priceRafRef = useRef<number | null>(null);
   const sessionTokenRef = useRef(0);
 
   stepIndexRef.current = stepIndex;
+  activeClipRef.current = activeClip;
 
   const scheduleTimeout = useCallback((fn: () => void, ms: number) => {
     const id = window.setTimeout(fn, ms);
@@ -177,45 +242,122 @@ export default function App() {
       cancelAnimationFrame(videoMonitorRafRef.current);
       videoMonitorRafRef.current = null;
     }
-    if (priceRafRef.current !== null) {
-      cancelAnimationFrame(priceRafRef.current);
-      priceRafRef.current = null;
-    }
   }, []);
 
+  const startBackgroundWarmup = useCallback(() => {
+    if (preloadStartedRef.current) return;
+    preloadStartedRef.current = true;
+    setMountedUpTo((prev) => Math.max(prev, 1));
+    hydratePersistedVideos(ALL_VIDEO_URLS).finally(() => {
+      startVideoPreloadQueue(BACKGROUND_PRELOAD_ORDER);
+    });
+  }, []);
+
+  // Re-measure viewport right after mount for mobile WebViews that initialize at 0x0
+  useLayoutEffect(() => {
+    const { W, H } = getViewportSize();
+    setLayout(computeLayout(W, H));
+  }, []);
+
+  // Instant first paint reveal + deferred clip 0 preload + deferred jar mask
   useEffect(() => {
-    setJarMaskUrl(createJarMaskDataUrl());
-
-    const firstVid = videoRefs.current[0];
-    if (firstVid && firstVid.readyState >= 2) {
-      firstVid.pause();
-      setLoaded(true);
-    }
-
-    const fallbackTimer = window.setTimeout(() => {
-      setLoaded(true);
-    }, 1500);
-
     const raf1 = requestAnimationFrame(() => {
+      setLoaded(true);
       requestAnimationFrame(() => {
         setArcReady(true);
       });
     });
 
+    // Give critical 27KB WebP poster + fonts + JS first-paint priority for 180ms
+    const clip0PreloadTimer = window.setTimeout(() => {
+      setVideo0PreloadReady(true);
+      hydratePersistedVideos([ALL_VIDEO_URLS[0]]);
+    }, 180);
+
+    // Generate jar mask lazily when browser is idle (0ms blocking on first load)
+    let idleHandle: number | null = null;
+    let maskFallbackTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const generateMask = () => {
+      ensureJarMaskUrl((url) => setJarMaskUrl(url));
+    };
+
+    if (typeof window.requestIdleCallback === 'function') {
+      idleHandle = window.requestIdleCallback(generateMask, { timeout: 1200 });
+    } else {
+      maskFallbackTimer = setTimeout(generateMask, 600);
+    }
+
+    const warmupFallback = window.setTimeout(() => {
+      startBackgroundWarmup();
+    }, 1400);
+
+    const unsubscribe = subscribeMediaCache((remoteUrl, blobUrl) => {
+      const idx = ALL_VIDEO_URLS.indexOf(remoteUrl);
+      if (idx === -1) return;
+
+      setVideoSrcs((prev) => {
+        if (prev[idx] === blobUrl) return prev;
+        const isSafeToSwap =
+          idx > stepIndexRef.current &&
+          idx !== activeClipRef.current &&
+          !busyRef.current;
+
+        const clip0El = videoRefs.current[0];
+        const isClip0Idle =
+          idx === 0 &&
+          stepIndexRef.current === 0 &&
+          !busyRef.current &&
+          (!clip0El || (clip0El.paused && clip0El.readyState < 2));
+
+        if (!isSafeToSwap && !isClip0Idle) {
+          return prev;
+        }
+        const next = [...prev];
+        next[idx] = blobUrl;
+        return next;
+      });
+    });
+
     return () => {
-      window.clearTimeout(fallbackTimer);
       cancelAnimationFrame(raf1);
+      window.clearTimeout(clip0PreloadTimer);
+      window.clearTimeout(warmupFallback);
+      if (maskFallbackTimer !== null) clearTimeout(maskFallbackTimer);
+      if (idleHandle !== null && typeof window.cancelIdleCallback === 'function') {
+        window.cancelIdleCallback(idleHandle);
+      }
+      unsubscribe();
     };
-  }, []);
+  }, [startBackgroundWarmup]);
 
+  // Expand mounted video window as user advances
   useEffect(() => {
+    const needed = Math.min(PARFAIT_STEPS.length - 1, stepIndex + 1);
+    setMountedUpTo((prev) => Math.max(prev, needed));
+  }, [stepIndex]);
+
+  // rAF-throttled viewport resize listener (including mobile visualViewport)
+  useEffect(() => {
+    let resizeRaf: number | null = null;
     const onResize = () => {
-      setLayout(computeLayout(window.innerWidth, window.innerHeight));
+      if (resizeRaf !== null) return;
+      resizeRaf = requestAnimationFrame(() => {
+        resizeRaf = null;
+        const { W, H } = getViewportSize();
+        setLayout(computeLayout(W, H));
+      });
     };
-    window.addEventListener('resize', onResize);
-    return () => window.removeEventListener('resize', onResize);
+    window.addEventListener('resize', onResize, { passive: true });
+    window.visualViewport?.addEventListener('resize', onResize, { passive: true });
+    return () => {
+      window.removeEventListener('resize', onResize);
+      window.visualViewport?.removeEventListener('resize', onResize);
+      if (resizeRaf !== null) cancelAnimationFrame(resizeRaf);
+    };
   }, []);
 
+  // On-demand idle-pausing cursor ring lerp
   useEffect(() => {
     if (typeof window === 'undefined') return;
     if (window.matchMedia('(pointer: coarse)').matches) {
@@ -223,8 +365,40 @@ export default function App() {
       return;
     }
 
-    let rafId: number;
+    let rafId: number | null = null;
     let active = true;
+
+    const tick = () => {
+      if (!active) return;
+      const target = mousePosRef.current;
+      const cur = ringPosRef.current;
+      const dx = target.x - cur.x;
+      const dy = target.y - cur.y;
+
+      if (Math.abs(dx) < 0.08 && Math.abs(dy) < 0.08) {
+        cur.x = target.x;
+        cur.y = target.y;
+        if (cursorElRef.current) {
+          cursorElRef.current.style.transform = `translate3d(${cur.x}px, ${cur.y}px, 0) translate(-50%, -50%)`;
+        }
+        rafId = null;
+        return;
+      }
+
+      cur.x += dx * 0.2;
+      cur.y += dy * 0.2;
+
+      if (cursorElRef.current) {
+        cursorElRef.current.style.transform = `translate3d(${cur.x}px, ${cur.y}px, 0) translate(-50%, -50%)`;
+      }
+      rafId = requestAnimationFrame(tick);
+    };
+
+    const scheduleTick = () => {
+      if (rafId === null && active) {
+        rafId = requestAnimationFrame(tick);
+      }
+    };
 
     const onMouseMove = (e: MouseEvent) => {
       mousePosRef.current.x = e.clientX;
@@ -236,6 +410,7 @@ export default function App() {
         }
         return true;
       });
+      scheduleTick();
     };
 
     const onMouseLeave = () => setCursorVisible(false);
@@ -245,60 +420,13 @@ export default function App() {
     document.addEventListener('mouseleave', onMouseLeave);
     window.addEventListener('touchstart', onTouchStart, { passive: true, once: true });
 
-    const tick = () => {
-      if (!active) return;
-      const target = mousePosRef.current;
-      const cur = ringPosRef.current;
-      cur.x += (target.x - cur.x) * 0.2;
-      cur.y += (target.y - cur.y) * 0.2;
-
-      if (cursorElRef.current) {
-        cursorElRef.current.style.transform = `translate3d(${cur.x}px, ${cur.y}px, 0) translate(-50%, -50%)`;
-      }
-      rafId = requestAnimationFrame(tick);
-    };
-
-    rafId = requestAnimationFrame(tick);
-
     return () => {
       active = false;
-      cancelAnimationFrame(rafId);
+      if (rafId !== null) cancelAnimationFrame(rafId);
       window.removeEventListener('mousemove', onMouseMove);
       document.removeEventListener('mouseleave', onMouseLeave);
       window.removeEventListener('touchstart', onTouchStart);
     };
-  }, []);
-
-  const animatePriceTo = useCallback((targetPrice: number) => {
-    if (priceRafRef.current !== null) {
-      cancelAnimationFrame(priceRafRef.current);
-      priceRafRef.current = null;
-    }
-    const startPrice = displayedPriceRef.current;
-    if (prefersReducedMotion() || Math.abs(targetPrice - startPrice) < 0.001) {
-      displayedPriceRef.current = targetPrice;
-      setDisplayedPrice(targetPrice);
-      return;
-    }
-    const startTime = performance.now();
-    const duration = 650;
-
-    const step = (now: number) => {
-      const t = Math.min(1, (now - startTime) / duration);
-      const eased = 1 - Math.pow(1 - t, 3);
-      const val = startPrice + (targetPrice - startPrice) * eased;
-      displayedPriceRef.current = val;
-      setDisplayedPrice(val);
-      if (t < 1) {
-        priceRafRef.current = requestAnimationFrame(step);
-      } else {
-        displayedPriceRef.current = targetPrice;
-        setDisplayedPrice(targetPrice);
-        priceRafRef.current = null;
-      }
-    };
-
-    priceRafRef.current = requestAnimationFrame(step);
   }, []);
 
   const computeTotalForState = useCallback((stepsCount: number, withCrunch: boolean) => {
@@ -318,7 +446,17 @@ export default function App() {
       const idx = stepIndexRef.current;
       if (busyRef.current || idx >= 7) return;
 
+      setVideo0PreloadReady(true);
+      if (!jarMaskUrl) {
+        ensureJarMaskUrl((url) => setJarMaskUrl(url));
+      }
+      startBackgroundWarmup();
+
       const token = sessionTokenRef.current;
+
+      if (idx + 1 < ALL_VIDEO_URLS.length) {
+        prioritizeVideoUrls(ALL_VIDEO_URLS.slice(idx + 1));
+      }
 
       if (skipCrunch && idx === 6) {
         busyRef.current = true;
@@ -340,11 +478,12 @@ export default function App() {
 
       const step = PARFAIT_STEPS[idx];
       const nextStep = idx + 1;
-      const newTotal = computeTotalForState(nextStep, idx === 6);
+      setMountedUpTo((prev) => Math.max(prev, Math.min(6, idx + 1)));
 
       if (prefersReducedMotion()) {
         busyRef.current = true;
         setIsBusy(true);
+        if (idx === 0) setClip0Playing(true);
         const vid = videoRefs.current[idx];
         if (vid) {
           vid.pause();
@@ -360,7 +499,6 @@ export default function App() {
         setStepIndex(nextStep);
         stepIndexRef.current = nextStep;
         if (idx === 6) setCrunchAdded(true);
-        animatePriceTo(newTotal);
 
         if (nextStep === 7) {
           autoplayRef.current = false;
@@ -432,6 +570,7 @@ export default function App() {
             videoMonitorRafRef.current = null;
           }
 
+          if (idx === 0) setClip0Playing(true);
           vid.pause();
           setStepIndex(nextStep);
           stepIndexRef.current = nextStep;
@@ -439,7 +578,6 @@ export default function App() {
             setCrunchAdded(true);
           }
           setBigWord((w) => ({ ...w, visible: false }));
-          animatePriceTo(newTotal);
 
           scheduleTimeout(() => {
             if (sessionTokenRef.current !== token) return;
@@ -472,12 +610,22 @@ export default function App() {
         const playPromise = vid.play();
         if (playPromise && typeof playPromise.catch === 'function') {
           playPromise.catch(() => {
-            scheduleTimeout(completeClip, 1800);
+            // Fallback if a mobile browser rejects blob URL or autoplay
+            if (vid.src.startsWith('blob:')) {
+              vid.src = ALL_VIDEO_URLS[idx];
+              vid.load();
+              vid.play().catch(() => scheduleTimeout(completeClip, 1800));
+            } else {
+              scheduleTimeout(completeClip, 1800);
+            }
           });
         }
 
         const monitorFrame = () => {
           if (stepCompleted || sessionTokenRef.current !== token) return;
+          if (idx === 0 && vid.currentTime > 0.03) {
+            setClip0Playing(true);
+          }
           if (vid.currentTime >= 4.0 || vid.ended) {
             completeClip();
             return;
@@ -493,7 +641,7 @@ export default function App() {
         }, 6500);
       }, 260);
     },
-    [animatePriceTo, computeTotalForState, scheduleTimeout]
+    [jarMaskUrl, scheduleTimeout, startBackgroundWarmup]
   );
 
   const handleReset = useCallback(() => {
@@ -508,16 +656,18 @@ export default function App() {
     setShowReceipt(false);
     setIsServing(false);
     setOrderFadeOut(false);
+    setClip0Playing(false);
     setBigWord((w) => ({ ...w, visible: false }));
 
     setStepIndex(0);
     stepIndexRef.current = 0;
     setCrunchAdded(false);
-    animatePriceTo(BASE_PRICE);
 
     setPrevClip(null);
     setCrossfadingClip(null);
     setActiveClip(0);
+
+    setVideoSrcs(ALL_VIDEO_URLS.map((url) => getMemoryCachedUrl(url) ?? url));
 
     videoRefs.current.forEach((vid) => {
       if (!vid) return;
@@ -528,7 +678,7 @@ export default function App() {
         // ignore
       }
     });
-  }, [animatePriceTo, clearAllTimersAndMonitors]);
+  }, [clearAllTimersAndMonitors]);
 
   const handleTogglePlay = useCallback(() => {
     if (isPlaying) {
@@ -611,8 +761,6 @@ export default function App() {
   const currentStep = PARFAIT_STEPS[activeStepIndex];
   const counterLabel = `${toPersianDigits(String(Math.min(stepIndex + 1, 7)).padStart(2, '0'))} از ${toPersianDigits('07')}`;
 
-  const formattedPrice = formatPersianPrice(displayedPrice);
-
   const pushScale = isPushedIn ? (layout.isPortrait ? 1.35 : 1.55) : 1;
   const originX = 0.4945 * layout.SW;
   const originY = 0.2 * layout.SH;
@@ -649,6 +797,8 @@ export default function App() {
       }
     : {};
 
+  const showEmptyPoster = activeClip === 0 && !clip0Playing && stepIndex === 0;
+
   return (
     <div
       className={`scene relative w-full h-full overflow-hidden ${loaded ? 'loaded' : ''} ${
@@ -672,23 +822,38 @@ export default function App() {
           transformOrigin: '0 0',
           transform: stageTransform,
           transition: stageTransition,
+          willChange: isPushedIn ? 'transform' : 'auto',
         }}
       >
-        {/* 7 stacked pour videos */}
-        <div
-          className={`absolute inset-0 ${
-            layout.isPortrait
-              ? 'video-fade-y'
-              : layout.edgeFadeX
-                ? 'video-fade-x'
-                : ''
-          }`}
-        >
+        {/* Instant first-paint WebP poster + windowed video stack (no mask-image over videos!) */}
+        <div className="absolute inset-0">
+          {showEmptyPoster && (
+            <img
+              src="./poster-empty-jar.webp"
+              alt="شیشه خالی پارفه"
+              decoding="sync"
+              fetchPriority="high"
+              onLoad={() => {
+                setLoaded(true);
+                setVideo0PreloadReady(true);
+              }}
+              className="absolute inset-0 w-full h-full object-cover pointer-events-none"
+              style={{ zIndex: 2 }}
+            />
+          )}
+
           {PARFAIT_STEPS.map((step, i) => {
+            if (i > mountedUpTo) return null;
+
             const isActive = activeClip === i;
             const isPrev = prevClip === i;
+            const isNext = i === activeClip + 1;
             const isVisible = isActive || isPrev;
             const isCrossfade = crossfadingClip === i;
+
+            // Keep Clip 0 beneath poster until it actually starts playing
+            const zIndex =
+              i === 0 && showEmptyPoster ? 1 : isActive ? 2 : isPrev ? 1 : 0;
 
             return (
               <video
@@ -696,10 +861,19 @@ export default function App() {
                 ref={(el) => {
                   videoRefs.current[i] = el;
                 }}
-                src={step.videoUrl}
+                src={videoSrcs[i]}
+                poster={i === 0 ? './poster-empty-jar.webp' : undefined}
                 muted
                 playsInline
-                preload="auto"
+                preload={
+                  i === 0
+                    ? video0PreloadReady
+                      ? 'auto'
+                      : 'none'
+                    : isActive || isNext
+                      ? 'auto'
+                      : 'metadata'
+                }
                 onLoadedData={
                   i === 0
                     ? (e) => {
@@ -712,19 +886,78 @@ export default function App() {
                             // ignore
                           }
                         }
-                        setLoaded(true);
+                        startBackgroundWarmup();
+                      }
+                    : undefined
+                }
+                onPlaying={
+                  i === 0
+                    ? () => {
+                        setClip0Playing(true);
                       }
                     : undefined
                 }
                 className="absolute inset-0 w-full h-full object-cover pointer-events-none"
                 style={{
                   opacity: isVisible ? 1 : 0,
-                  zIndex: isActive ? 2 : isPrev ? 1 : 0,
+                  visibility: isVisible || isNext ? 'visible' : 'hidden',
+                  zIndex,
                   transition: isCrossfade ? 'opacity 0.32s linear' : 'none',
                 }}
               />
             );
           })}
+
+          {/* Safe edge fade overlays matching --page (#e4c3c8) without WebKit video mask bugs */}
+          {layout.isPortrait && (
+            <>
+              <div
+                aria-hidden="true"
+                className="absolute inset-x-0 top-0 pointer-events-none"
+                style={{
+                  height: '11%',
+                  zIndex: 3,
+                  background:
+                    'linear-gradient(to bottom, #e4c3c8 0%, rgba(228,195,200,0) 100%)',
+                }}
+              />
+              <div
+                aria-hidden="true"
+                className="absolute inset-x-0 bottom-0 pointer-events-none"
+                style={{
+                  height: '13%',
+                  zIndex: 3,
+                  background:
+                    'linear-gradient(to top, #e4c3c8 0%, rgba(228,195,200,0) 100%)',
+                }}
+              />
+            </>
+          )}
+
+          {!layout.isPortrait && layout.edgeFadeX && (
+            <>
+              <div
+                aria-hidden="true"
+                className="absolute inset-y-0 left-0 pointer-events-none"
+                style={{
+                  width: '7%',
+                  zIndex: 3,
+                  background:
+                    'linear-gradient(to right, #e4c3c8 0%, rgba(228,195,200,0) 100%)',
+                }}
+              />
+              <div
+                aria-hidden="true"
+                className="absolute inset-y-0 right-0 pointer-events-none"
+                style={{
+                  width: '7%',
+                  zIndex: 3,
+                  background:
+                    'linear-gradient(to left, #e4c3c8 0%, rgba(228,195,200,0) 100%)',
+                }}
+              />
+            </>
+          )}
         </div>
 
         {/* Big word behind the jar (masked by jar-shaped canvas hole) */}
@@ -775,7 +1008,7 @@ export default function App() {
               top: '10.2%',
               transform: 'translate(-50%, -50%)',
               zIndex: 6,
-              '--delay': '0.45s',
+              '--delay': '0.32s',
             } as React.CSSProperties
           }
         >
@@ -783,7 +1016,8 @@ export default function App() {
             className="fx"
             style={{
               opacity: orderFadeOut ? 0 : 1,
-              transition: 'opacity 0.45s var(--ease)',
+              visibility: orderFadeOut ? 'hidden' : 'visible',
+              transition: 'opacity 0.45s var(--ease), visibility 0.45s var(--ease)',
             }}
           >
             <div
@@ -812,7 +1046,7 @@ export default function App() {
               top: '16%',
               height: '67.3%',
               zIndex: 6,
-              '--delay': '0.55s',
+              '--delay': '0.38s',
             } as React.CSSProperties
           }
           aria-hidden="true"
@@ -821,7 +1055,8 @@ export default function App() {
             className="fx relative h-full"
             style={{
               opacity: orderFadeOut ? 0 : 1,
-              transition: 'opacity 0.45s var(--ease)',
+              visibility: orderFadeOut ? 'hidden' : 'visible',
+              transition: 'opacity 0.45s var(--ease), visibility 0.45s var(--ease)',
             }}
           >
             <div
@@ -904,7 +1139,8 @@ export default function App() {
           style={{
             zIndex: 7,
             opacity: orderFadeOut ? 0 : 1,
-            transition: 'opacity 0.45s var(--ease)',
+            visibility: orderFadeOut ? 'hidden' : 'visible',
+            transition: 'opacity 0.45s var(--ease), visibility 0.45s var(--ease)',
           }}
         >
           {addedSteps.map((layer, index) => {
@@ -1021,7 +1257,7 @@ export default function App() {
       >
         {/* Right (start in RTL): Logo + Tagline */}
         <div className="flex items-baseline gap-5 shrink-0 pointer-events-auto">
-          <div className="reveal" style={{ '--delay': '0.05s' } as React.CSSProperties}>
+          <div className="reveal" style={{ '--delay': '0.03s' } as React.CSSProperties}>
             <h1
               className="font-serif-display m-0 whitespace-nowrap"
               style={{
@@ -1036,7 +1272,7 @@ export default function App() {
 
           <div
             className="portrait-hide reveal"
-            style={{ '--delay': '0.15s' } as React.CSSProperties}
+            style={{ '--delay': '0.1s' } as React.CSSProperties}
           >
             <span
               className="fx font-mono-spec whitespace-nowrap"
@@ -1050,13 +1286,13 @@ export default function App() {
           </div>
         </div>
 
-        {/* Center: 7 step bars (moves to bottom in portrait) */}
+        {/* Center: 7 step bars */}
         <div
           className="step-bars-wrap reveal flex items-start pointer-events-auto"
           style={
             {
               gap: 'calc(1.1 * var(--u))',
-              '--delay': '0.25s',
+              '--delay': '0.16s',
             } as React.CSSProperties
           }
         >
@@ -1096,13 +1332,13 @@ export default function App() {
           </div>
         </div>
 
-        {/* Left (end in RTL): counter + price + play/reset */}
+        {/* Left (end in RTL): counter + isolated PriceDisplay + play/reset */}
         <div
           className="reveal flex items-center shrink-0 pointer-events-auto"
           style={
             {
               gap: 'calc(1.6 * var(--u))',
-              '--delay': '0.3s',
+              '--delay': '0.22s',
             } as React.CSSProperties
           }
         >
@@ -1116,26 +1352,7 @@ export default function App() {
             {counterLabel}
           </span>
 
-          <div
-            className="font-serif-display whitespace-nowrap flex items-baseline gap-1"
-            style={{
-              fontSize: 'max(22px, calc(2.05 * var(--u)))',
-              lineHeight: 1,
-              color: 'var(--price)',
-            }}
-          >
-            <span>{formattedPrice}</span>
-            <span
-              className="font-mono-spec"
-              style={{
-                fontSize: '0.42em',
-                color: 'var(--price)',
-                opacity: 0.85,
-              }}
-            >
-              دلار
-            </span>
-          </div>
+          <PriceDisplay targetPrice={totalPrice} />
 
           <div className="flex items-center" style={{ gap: 'calc(0.75 * var(--u))' }}>
             <button
@@ -1164,7 +1381,7 @@ export default function App() {
         </div>
       </header>
 
-      {/* Arc Stepper (physical left side of jar; Portrait horizontal row) */}
+      {/* Arc Stepper */}
       <div
         dir="ltr"
         className="fx fixed inset-0 pointer-events-none z-20"
@@ -1176,7 +1393,7 @@ export default function App() {
         {!layout.isPortrait && (
           <div
             className="reveal"
-            style={{ '--delay': '0.5s' } as React.CSSProperties}
+            style={{ '--delay': '0.35s' } as React.CSSProperties}
           >
             <div
               style={{
@@ -1301,14 +1518,14 @@ export default function App() {
                   right: '5vw',
                   top: `${portraitRowY + activeIconRadius + 18}px`,
                   textAlign: 'center',
-                  '--delay': '0.5s',
+                  '--delay': '0.35s',
                 } as React.CSSProperties)
               : ({
                   left: `${cardLeft}px`,
                   top: `${activeIconY}px`,
                   maxWidth: `${cardMaxWidth}px`,
                   textAlign: 'right',
-                  '--delay': '0.5s',
+                  '--delay': '0.35s',
                 } as React.CSSProperties)
           }
         >
@@ -1401,7 +1618,7 @@ export default function App() {
                     color: 'var(--addon-tag)',
                   }}
                 >
-                  + {formatPersianPrice(currentStep.price)} دلار
+                  + {toPersianDigits(currentStep.price.toFixed(2))} دلار
                 </span>
               </button>
 
@@ -1424,18 +1641,22 @@ export default function App() {
         </div>
       </div>
 
-      {/* Receipt & Serving Card */}
-      <ReceiptCard
-        visible={showReceipt}
-        isPortrait={layout.isPortrait}
-        left={receiptLeft}
-        top={receiptTop}
-        addedSteps={addedSteps}
-        totalPrice={totalPrice}
-        isServing={isServing}
-        onPlaceOrder={handlePlaceOrder}
-        onReset={handleReset}
-      />
+      {/* Lazy-loaded Receipt & Serving Card (only mounted once approaching step 6+) */}
+      {(stepIndex >= 5 || showReceipt) && (
+        <Suspense fallback={null}>
+          <LazyReceiptCard
+            visible={showReceipt}
+            isPortrait={layout.isPortrait}
+            left={receiptLeft}
+            top={receiptTop}
+            addedSteps={addedSteps}
+            totalPrice={totalPrice}
+            isServing={isServing}
+            onPlaceOrder={handlePlaceOrder}
+            onReset={handleReset}
+          />
+        </Suspense>
+      )}
 
       {/* Custom Cursor Ring (Mouse only) */}
       {!isTouchDevice && (

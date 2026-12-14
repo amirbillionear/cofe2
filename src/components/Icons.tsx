@@ -5,7 +5,7 @@ interface IconProps {
   className?: string;
 }
 
-export const IngredientIcon: React.FC<{ id: IngredientIconId } & IconProps> = ({
+export const IngredientIcon: React.FC<{ id: IngredientIconId } & IconProps> = React.memo(({
   id,
   className = '',
 }) => {
@@ -81,7 +81,7 @@ export const IngredientIcon: React.FC<{ id: IngredientIconId } & IconProps> = ({
         </svg>
       );
   }
-};
+});
 
 export const PlayIcon: React.FC<IconProps> = ({ className = '' }) => (
   <svg

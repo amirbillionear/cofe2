@@ -18,7 +18,7 @@ interface ReceiptCardProps {
   onReset: () => void;
 }
 
-export const ReceiptCard: React.FC<ReceiptCardProps> = ({
+export const ReceiptCard: React.FC<ReceiptCardProps> = React.memo(({
   visible,
   isPortrait,
   left,
@@ -304,4 +304,4 @@ export const ReceiptCard: React.FC<ReceiptCardProps> = ({
       </div>
     </div>
   );
-};
+});
